@@ -16,4 +16,4 @@ data:
     apiVersion: config.openshift.io/v1
     kind: GenericControllerConfig
     servingInfo:
-      bindAddress: ":60000"
+      bindAddress: "0.0.0.0:60000"
