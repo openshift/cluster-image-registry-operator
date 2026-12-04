@@ -21,7 +21,7 @@ const (
 )
 
 var _ = g.Describe("[Feature:ClusterImageRegistryOperator] image-registry operator", func() {
-	g.It("[NetworkPolicy] should ensure image-registry NetworkPolicies are defined", func() {
+	g.It("[NetworkPolicy][Disruptive] should ensure image-registry NetworkPolicies are defined", func() {
 		framework.SetupAvailableImageRegistry(g.GinkgoTB(), nil)
 		testImageRegistryNetworkPolicies()
 	})
