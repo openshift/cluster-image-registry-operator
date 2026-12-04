@@ -1,6 +1,9 @@
 package metrics
 
-import "github.com/prometheus/client_golang/prometheus"
+import (
+	"github.com/prometheus/client_golang/prometheus"
+	"k8s.io/component-base/metrics/legacyregistry"
+)
 
 var (
 	registry            = prometheus.NewRegistry()
@@ -37,6 +40,17 @@ var (
 
 func init() {
 	registry.MustRegister(
+		storageReconfigured,
+		imagePrunerInstallStatus,
+		azurePrimaryKeyCache,
+		imageStreamTags,
+		storageType,
+	)
+
+	// The library-go authenticated metrics server serves the component-base
+	// legacy registry. Register these collectors there as well as in the local
+	// registry used by the standalone metrics server.
+	legacyregistry.Registerer().MustRegister(
 		storageReconfigured,
 		imagePrunerInstallStatus,
 		azurePrimaryKeyCache,

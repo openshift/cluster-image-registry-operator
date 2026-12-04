@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"net"
 	"os"
 	"testing"
 
@@ -153,7 +156,7 @@ servingInfo:
 				configPath = tmpFile.Name()
 			}
 
-			config, err := readAndParseControllerConfig(configPath)
+			config, content, err := readAndParseControllerConfig(configPath)
 
 			if tc.expectError {
 				if err == nil {
@@ -164,6 +167,9 @@ servingInfo:
 
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
+			}
+			if string(content) != tc.configContent {
+				t.Errorf("config content = %q, want %q", content, tc.configContent)
 			}
 
 			if config == nil {
@@ -178,8 +184,166 @@ servingInfo:
 }
 
 func Test_readAndParseControllerConfig_nonExistentFile(t *testing.T) {
-	_, err := readAndParseControllerConfig("/nonexistent/file.yaml")
+	_, _, err := readAndParseControllerConfig("/nonexistent/file.yaml")
 	if err == nil {
 		t.Error("expected error for non-existent file")
+	}
+}
+
+func Test_normalizeBindAddress(t *testing.T) {
+	testCases := []struct {
+		name         string
+		bindAddress  string
+		bindNetwork  string
+		wantAddress  string
+		wantLoopback bool
+		wantError    bool
+	}{
+		{
+			name:        "empty host binds to all interfaces",
+			bindAddress: ":60000",
+			wantAddress: "0.0.0.0:60000",
+		},
+		{
+			name:        "IPv4 address is preserved",
+			bindAddress: "127.0.0.1:60000",
+			wantAddress: "127.0.0.1:60000",
+		},
+		{
+			name:        "IPv6 address is preserved",
+			bindAddress: "[::1]:60000",
+			wantAddress: "[::1]:60000",
+		},
+		{
+			name:        "IPv6 wildcard is used for tcp6",
+			bindAddress: ":60000",
+			bindNetwork: "tcp6",
+			wantAddress: "[::]:60000",
+		},
+		{
+			name:        "IPv4 wildcard is used for tcp4",
+			bindAddress: ":60000",
+			bindNetwork: "tcp4",
+			wantAddress: "0.0.0.0:60000",
+		},
+		{
+			name:         "hostname resolves to loopback IP",
+			bindAddress:  "localhost:60000",
+			wantLoopback: true,
+		},
+		{
+			name:        "missing port is rejected",
+			bindAddress: "localhost",
+			wantError:   true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := normalizeBindAddress(context.Background(), tc.bindAddress, tc.bindNetwork)
+			if tc.wantError {
+				if err == nil {
+					t.Fatal("expected error but got none")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if tc.wantLoopback {
+				host, port, err := net.SplitHostPort(got)
+				if err != nil {
+					t.Fatalf("normalized address is invalid: %v", err)
+				}
+				ip := net.ParseIP(host)
+				if ip == nil || !ip.IsLoopback() {
+					t.Errorf("expected a loopback IP, got %q", host)
+				}
+				if port != "60000" {
+					t.Errorf("expected port 60000, got %q", port)
+				}
+				return
+			}
+
+			if got != tc.wantAddress {
+				t.Errorf("normalizeBindAddress() = %q, want %q", got, tc.wantAddress)
+			}
+		})
+	}
+}
+
+func Test_normalizeBindAddress_cancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := normalizeBindAddress(ctx, "localhost:60000", "")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context cancellation error, got %v", err)
+	}
+}
+
+func Test_selectBindIP(t *testing.T) {
+	ipv4 := net.ParseIP("192.0.2.1")
+	ipv6 := net.ParseIP("2001:db8::1")
+	testCases := []struct {
+		name        string
+		ips         []net.IP
+		bindNetwork string
+		wantIP      net.IP
+		wantError   bool
+	}{
+		{
+			name:   "default tcp prefers IPv4 when both families are returned",
+			ips:    []net.IP{ipv6, ipv4},
+			wantIP: ipv4,
+		},
+		{
+			name:        "tcp4 selects IPv4",
+			ips:         []net.IP{ipv6, ipv4},
+			bindNetwork: "tcp4",
+			wantIP:      ipv4,
+		},
+		{
+			name:        "tcp6 selects IPv6",
+			ips:         []net.IP{ipv4, ipv6},
+			bindNetwork: "tcp6",
+			wantIP:      ipv6,
+		},
+		{
+			name:   "default tcp falls back to IPv6 when IPv4 is unavailable",
+			ips:    []net.IP{ipv6},
+			wantIP: ipv6,
+		},
+		{
+			name:        "tcp4 rejects an IPv6-only result",
+			ips:         []net.IP{ipv6},
+			bindNetwork: "tcp4",
+			wantError:   true,
+		},
+		{
+			name:        "tcp6 rejects an IPv4-only result",
+			ips:         []net.IP{ipv4},
+			bindNetwork: "tcp6",
+			wantError:   true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := selectBindIP(tc.ips, tc.bindNetwork)
+			if tc.wantError {
+				if err == nil {
+					t.Fatal("expected error but got none")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !got.Equal(tc.wantIP) {
+				t.Errorf("selectBindIP() = %q, want %q", got, tc.wantIP)
+			}
+		})
 	}
 }

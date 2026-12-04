@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"runtime"
@@ -18,11 +19,11 @@ import (
 	"k8s.io/utils/clock"
 
 	configv1 "github.com/openshift/api/config/v1"
+	operatorv1alpha1 "github.com/openshift/api/operator/v1alpha1"
 	"github.com/openshift/library-go/pkg/controller/controllercmd"
 	kubeyaml "k8s.io/apimachinery/pkg/util/yaml"
 
 	"github.com/openshift/cluster-image-registry-operator/pkg/defaults"
-	"github.com/openshift/cluster-image-registry-operator/pkg/metrics"
 	"github.com/openshift/cluster-image-registry-operator/pkg/nodeca"
 	"github.com/openshift/cluster-image-registry-operator/pkg/operator"
 	"github.com/openshift/cluster-image-registry-operator/pkg/signals"
@@ -35,6 +36,8 @@ var (
 	filesToWatch     []string
 )
 
+const bindAddressLookupTimeout = 5 * time.Second
+
 func printVersion() {
 	klog.Infof("Cluster Image Registry Operator Version: %s", version.Version)
 	klog.Infof("Go Version: %s", runtime.Version())
@@ -42,9 +45,10 @@ func printVersion() {
 }
 
 // readAndParseControllerConfig reads and parses the controller configuration file.
+// The raw file bytes are returned for the restart observer's initial baseline.
 // If path is empty, returns default config (for backwards compatibility during
 // migration to file-based configuration).
-func readAndParseControllerConfig(path string) (*configv1.GenericControllerConfig, error) {
+func readAndParseControllerConfig(path string) (*configv1.GenericControllerConfig, []byte, error) {
 	config := &configv1.GenericControllerConfig{
 		ServingInfo: configv1.HTTPServingInfo{
 			ServingInfo: configv1.ServingInfo{
@@ -53,16 +57,16 @@ func readAndParseControllerConfig(path string) (*configv1.GenericControllerConfi
 		},
 	}
 	if path == "" {
-		return config, nil
+		return config, nil, nil
 	}
 
 	content, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read config file: %w", err)
+		return nil, nil, fmt.Errorf("failed to read config file: %w", err)
 	}
 
 	if err := kubeyaml.Unmarshal(content, config); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal config content: %w", err)
+		return nil, nil, fmt.Errorf("failed to unmarshal config content: %w", err)
 	}
 
 	// make sure we always have a bind address present in the config. This
@@ -72,7 +76,88 @@ func readAndParseControllerConfig(path string) (*configv1.GenericControllerConfi
 		config.ServingInfo.BindAddress = ":60000"
 	}
 
-	return config, nil
+	return config, content, nil
+}
+
+// normalizeBindAddress converts bind addresses accepted by net.Listen but not
+// by library-go's serving options to an IP address and port.
+func normalizeBindAddress(ctx context.Context, bindAddress, bindNetwork string) (string, error) {
+	host, port, err := net.SplitHostPort(bindAddress)
+	if err != nil {
+		return "", fmt.Errorf("invalid bind address %q: %w", bindAddress, err)
+	}
+
+	if host == "" {
+		// Preserve the generic tcp listener's dual-stack wildcard behavior.
+		host = "0.0.0.0"
+		if bindNetwork == "tcp6" {
+			host = "::"
+		}
+		return net.JoinHostPort(host, port), nil
+	}
+
+	if net.ParseIP(host) != nil {
+		return bindAddress, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("failed to resolve bind address host %q: %w", host, err)
+	}
+
+	lookupNetwork := "ip"
+	switch bindNetwork {
+	case "tcp4":
+		lookupNetwork = "ip4"
+	case "tcp6":
+		lookupNetwork = "ip6"
+	}
+
+	lookupCtx, cancel := context.WithTimeout(ctx, bindAddressLookupTimeout)
+	defer cancel()
+
+	ips, err := net.DefaultResolver.LookupIP(lookupCtx, lookupNetwork, host)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve bind address host %q: %w", host, err)
+	}
+	ip, err := selectBindIP(ips, bindNetwork)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve bind address host %q: %w", host, err)
+	}
+
+	return net.JoinHostPort(ip.String(), port), nil
+}
+
+// selectBindIP selects the address family requested by BindNetwork. With the
+// default tcp network, prefer IPv4 as net.Listen does, then fall back to IPv6.
+// library-go's serving options accept only one bind IP, so a multi-address
+// hostname must be reduced to one address.
+func selectBindIP(ips []net.IP, bindNetwork string) (net.IP, error) {
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no IP addresses found")
+	}
+
+	switch bindNetwork {
+	case "tcp4":
+		for _, ip := range ips {
+			if ip.To4() != nil {
+				return ip, nil
+			}
+		}
+		return nil, fmt.Errorf("no IPv4 addresses found")
+	case "tcp6":
+		for _, ip := range ips {
+			if ip.To4() == nil {
+				return ip, nil
+			}
+		}
+		return nil, fmt.Errorf("no IPv6 addresses found")
+	default:
+		for _, ip := range ips {
+			if ip.To4() != nil {
+				return ip, nil
+			}
+		}
+		return ips[0], nil
+	}
 }
 
 func main() {
@@ -99,27 +184,35 @@ func main() {
 		Use:   "cluster-image-registry-operator",
 		Short: "OpenShift cluster image registry operator",
 		Run: func(cmd *cobra.Command, args []string) {
+			config, configContent, err := readAndParseControllerConfig(controllerConfig)
+			if err != nil {
+				log.Fatal(fmt.Errorf("failed to read config: %w", err))
+			}
+
+			config.ServingInfo.BindAddress, err = normalizeBindAddress(ctx, config.ServingInfo.BindAddress, config.ServingInfo.BindNetwork)
+			if err != nil {
+				log.Fatal(fmt.Errorf("failed to normalize bind address: %w", err))
+			}
+
+			// The serving certificate is injected into the operator pod by the
+			// service CA controller.
+			config.ServingInfo.CertFile = "/etc/secrets/tls.crt"
+			config.ServingInfo.KeyFile = "/etc/secrets/tls.key"
+
+			// Use the parsed bytes as the watcher's baseline so startup-time file changes are detected.
+			var startingFileContent map[string][]byte
+			if controllerConfig != "" {
+				startingFileContent = map[string][]byte{
+					controllerConfig: configContent,
+				}
+			}
+
 			ctrl := controllercmd.NewController(
 				"image-registry-operator",
 				func(ctx context.Context, cctx *controllercmd.ControllerContext) error {
 					printVersion()
-					config, err := readAndParseControllerConfig(controllerConfig)
-					if err != nil {
-						return fmt.Errorf("failed to read config: %w", err)
-					}
 
 					klog.Infof("Watching files %v...", filesToWatch)
-
-					metricsServer := metrics.NewServer(
-						"/etc/secrets/tls.crt",
-						"/etc/secrets/tls.key",
-						config.ServingInfo,
-					)
-
-					if err := metricsServer.Run(); err != nil {
-						return fmt.Errorf("failed to run metrics server: %w", err)
-					}
-
 					return operator.RunOperator(ctx, cctx.KubeConfig)
 				},
 				clock.RealClock{},
@@ -130,8 +223,12 @@ func main() {
 				defaults.ImageRegistryOperatorNamespace,
 				"openshift-master-controllers",
 			).WithRestartOnChange(
-				watchedFileChanged, nil, filesToWatch...,
-			)
+				watchedFileChanged, startingFileContent, filesToWatch...,
+			).WithServer(
+				config.ServingInfo,
+				operatorv1alpha1.DelegatedAuthentication{Disabled: config.Authentication.Disabled},
+				operatorv1alpha1.DelegatedAuthorization{Disabled: config.Authorization.Disabled},
+			).WithSkipInClusterAuthenticationLookup()
 
 			if err := ctrl.Run(ctx, nil); err != nil {
 				log.Fatal(err)
