@@ -1,8 +1,6 @@
 module github.com/cluster-image-registry-operator/move-blobs
 
-go 1.23.0
-
-toolchain go1.23.4
+go 1.26.0
 
 require (
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.18.0
