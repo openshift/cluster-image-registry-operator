@@ -252,15 +252,19 @@ func TestCreateStorageDeterministicNaming(t *testing.T) {
 
 	conflictBody := `{"error":{"code":409,"message":"Your previous request to create the named bucket succeeded and you already own it."}}`
 
+	kmsKey := "projects/test-project/locations/us-east1/keyRings/test-ring/cryptoKeys/test-key"
+
 	for _, tt := range []struct {
-		name       string
-		bucket     string
-		codes      []int
-		bodies     []string
-		transport  http.RoundTripper
-		wantErr    string
-		wantBucket string
-		wantCond   *operatorapi.OperatorCondition
+		name          string
+		bucket        string
+		keyID         string
+		codes         []int
+		bodies        []string
+		transport     http.RoundTripper
+		wantErr       string
+		wantBucket    string
+		wantCond      *operatorapi.OperatorCondition
+		wantEncrypted *operatorapi.OperatorCondition
 	}{
 		{
 			name:       "When bucket name is empty, it should generate a deterministic name and create the bucket",
@@ -280,6 +284,42 @@ func TestCreateStorageDeterministicNaming(t *testing.T) {
 			},
 			wantBucket: expectedBucket,
 			wantCond:   &operatorapi.OperatorCondition{Type: defaults.StorageExists, Status: operatorapi.ConditionTrue, Reason: "Creation Successful"},
+		},
+		{
+			name:          "When a bucket is created with a KMS key, it should report encryption as successful",
+			bucket:        "",
+			keyID:         kmsKey,
+			codes:         []int{http.StatusOK},
+			bodies:        []string{`{}`},
+			wantBucket:    expectedBucket,
+			wantCond:      &operatorapi.OperatorCondition{Type: defaults.StorageExists, Status: operatorapi.ConditionTrue, Reason: "Creation Successful"},
+			wantEncrypted: &operatorapi.OperatorCondition{Type: defaults.StorageEncrypted, Status: operatorapi.ConditionTrue, Reason: "Encryption Successful"},
+		},
+		{
+			name:   "When a bucket is reused and is encrypted with the configured KMS key, it should report encryption as successful",
+			bucket: "",
+			keyID:  kmsKey,
+			codes:  []int{http.StatusConflict, http.StatusOK},
+			bodies: []string{
+				conflictBody,
+				fmt.Sprintf(`{"name":%q,"labels":{%q:"owned"},"encryption":{"defaultKmsKeyName":%q}}`, expectedBucket, ownedLabelKey, kmsKey),
+			},
+			wantBucket:    expectedBucket,
+			wantCond:      &operatorapi.OperatorCondition{Type: defaults.StorageExists, Status: operatorapi.ConditionTrue, Reason: "Creation Successful"},
+			wantEncrypted: &operatorapi.OperatorCondition{Type: defaults.StorageEncrypted, Status: operatorapi.ConditionTrue, Reason: "Encryption Successful"},
+		},
+		{
+			name:   "When a bucket is reused but is not encrypted with the configured KMS key, it should report an encryption mismatch",
+			bucket: "",
+			keyID:  kmsKey,
+			codes:  []int{http.StatusConflict, http.StatusOK},
+			bodies: []string{
+				conflictBody,
+				fmt.Sprintf(`{"name":%q,"labels":{%q:"owned"},"encryption":{"defaultKmsKeyName":%q}}`, expectedBucket, ownedLabelKey, kmsKey+"-old"),
+			},
+			wantBucket:    expectedBucket,
+			wantCond:      &operatorapi.OperatorCondition{Type: defaults.StorageExists, Status: operatorapi.ConditionTrue, Reason: "Creation Successful"},
+			wantEncrypted: &operatorapi.OperatorCondition{Type: defaults.StorageEncrypted, Status: operatorapi.ConditionFalse, Reason: "Encryption Key Mismatch"},
 		},
 		{
 			name:   "When bucket exists but is owned by someone else, it should fail with an error",
@@ -357,6 +397,7 @@ func TestCreateStorageDeterministicNaming(t *testing.T) {
 						GCS: &imageregistryv1.ImageRegistryConfigStorageGCS{
 							Bucket: tt.bucket,
 							Region: region,
+							KeyID:  tt.keyID,
 						},
 					},
 				},
@@ -386,7 +427,22 @@ func TestCreateStorageDeterministicNaming(t *testing.T) {
 				}
 			}
 
+			if tt.wantEncrypted != nil {
+				cond := util.FetchCondition(config, tt.wantEncrypted.Type)
+				if cond.Status != tt.wantEncrypted.Status || cond.Reason != tt.wantEncrypted.Reason {
+					t.Errorf("expected condition %q status=%q reason=%q, got status=%q reason=%q (message=%q)",
+						tt.wantEncrypted.Type, tt.wantEncrypted.Status, tt.wantEncrypted.Reason, cond.Status, cond.Reason, cond.Message)
+				}
+			}
+
 			if tt.wantErr != "" {
+				// The controller persists spec changes made during a failed
+				// round, so a failed create must not leave the generated
+				// name in the spec: the next reconcile would treat it as
+				// user-supplied and could adopt a foreign bucket.
+				if tt.bucket == "" && config.Spec.Storage.GCS.Bucket != "" {
+					t.Errorf("expected spec bucket to remain empty on error, got %q", config.Spec.Storage.GCS.Bucket)
+				}
 				return
 			}
 
