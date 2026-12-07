@@ -36,7 +36,13 @@ var (
 	filesToWatch     []string
 )
 
-const bindAddressLookupTimeout = 5 * time.Second
+const (
+	defaultBindAddress = ":60000"
+	// The serving certificate is injected into the operator pod by the
+	// service CA controller.
+	defaultCertFile = "/etc/secrets/tls.crt"
+	defaultKeyFile  = "/etc/secrets/tls.key"
+)
 
 func printVersion() {
 	klog.Infof("Cluster Image Registry Operator Version: %s", version.Version)
@@ -44,120 +50,79 @@ func printVersion() {
 	klog.Infof("Go OS/Arch: %s/%s", runtime.GOOS, runtime.GOARCH)
 }
 
-// readAndParseControllerConfig reads and parses the controller configuration file.
-// The raw file bytes are returned for the restart observer's initial baseline.
-// If path is empty, returns default config (for backwards compatibility during
-// migration to file-based configuration).
+// readAndParseControllerConfig reads and parses the controller configuration
+// file and applies the serving defaults the operator needs. The raw file bytes
+// are returned for the restart observer's initial baseline. If path is empty,
+// returns default config (for backwards compatibility during migration to
+// file-based configuration).
 func readAndParseControllerConfig(path string) (*configv1.GenericControllerConfig, []byte, error) {
-	config := &configv1.GenericControllerConfig{
-		ServingInfo: configv1.HTTPServingInfo{
-			ServingInfo: configv1.ServingInfo{
-				BindAddress: ":60000",
-			},
-		},
-	}
-	if path == "" {
-		return config, nil, nil
+	config := &configv1.GenericControllerConfig{}
+
+	var content []byte
+	if path != "" {
+		var err error
+		content, err = os.ReadFile(path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to read config file: %w", err)
+		}
+
+		if err := kubeyaml.Unmarshal(content, config); err != nil {
+			return nil, nil, fmt.Errorf("failed to unmarshal config content: %w", err)
+		}
 	}
 
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to read config file: %w", err)
-	}
-
-	if err := kubeyaml.Unmarshal(content, config); err != nil {
-		return nil, nil, fmt.Errorf("failed to unmarshal config content: %w", err)
-	}
-
-	// make sure we always have a bind address present in the config. This
-	// is just for the case where the config has an explicitly empty
-	// bindAddress value.
-	if config.ServingInfo.BindAddress == "" {
-		config.ServingInfo.BindAddress = ":60000"
+	if err := defaultServingInfo(&config.ServingInfo); err != nil {
+		return nil, nil, err
 	}
 
 	return config, content, nil
 }
 
-// normalizeBindAddress converts bind addresses accepted by net.Listen but not
-// by library-go's serving options to an IP address and port.
-func normalizeBindAddress(ctx context.Context, bindAddress, bindNetwork string) (string, error) {
+// defaultServingInfo fills in the serving values the operator relies on and
+// rewrites the bind address into the form library-go's serving options accept.
+func defaultServingInfo(servingInfo *configv1.HTTPServingInfo) error {
+	if servingInfo.BindAddress == "" {
+		servingInfo.BindAddress = defaultBindAddress
+	}
+	if servingInfo.CertFile == "" {
+		servingInfo.CertFile = defaultCertFile
+	}
+	if servingInfo.KeyFile == "" {
+		servingInfo.KeyFile = defaultKeyFile
+	}
+
+	bindAddress, err := normalizeBindAddress(servingInfo.BindAddress, servingInfo.BindNetwork)
+	if err != nil {
+		return err
+	}
+	servingInfo.BindAddress = bindAddress
+
+	return nil
+}
+
+// normalizeBindAddress expands an empty host into an explicit wildcard address.
+// library-go's serving options require the host to be a literal IP, while
+// net.Listen also accepts ":60000". Go treats the empty host and the
+// unspecified address alike, so this preserves the listener behavior the
+// operator had before, dual-stack included.
+func normalizeBindAddress(bindAddress, bindNetwork string) (string, error) {
 	host, port, err := net.SplitHostPort(bindAddress)
 	if err != nil {
 		return "", fmt.Errorf("invalid bind address %q: %w", bindAddress, err)
 	}
 
 	if host == "" {
-		// Preserve the generic tcp listener's dual-stack wildcard behavior.
-		host = "0.0.0.0"
 		if bindNetwork == "tcp6" {
-			host = "::"
+			return net.JoinHostPort("::", port), nil
 		}
-		return net.JoinHostPort(host, port), nil
+		return net.JoinHostPort("0.0.0.0", port), nil
 	}
 
-	if net.ParseIP(host) != nil {
-		return bindAddress, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return "", fmt.Errorf("failed to resolve bind address host %q: %w", host, err)
+	if net.ParseIP(host) == nil {
+		return "", fmt.Errorf("invalid bind address %q: host must be an IP address", bindAddress)
 	}
 
-	lookupNetwork := "ip"
-	switch bindNetwork {
-	case "tcp4":
-		lookupNetwork = "ip4"
-	case "tcp6":
-		lookupNetwork = "ip6"
-	}
-
-	lookupCtx, cancel := context.WithTimeout(ctx, bindAddressLookupTimeout)
-	defer cancel()
-
-	ips, err := net.DefaultResolver.LookupIP(lookupCtx, lookupNetwork, host)
-	if err != nil {
-		return "", fmt.Errorf("failed to resolve bind address host %q: %w", host, err)
-	}
-	ip, err := selectBindIP(ips, bindNetwork)
-	if err != nil {
-		return "", fmt.Errorf("failed to resolve bind address host %q: %w", host, err)
-	}
-
-	return net.JoinHostPort(ip.String(), port), nil
-}
-
-// selectBindIP selects the address family requested by BindNetwork. With the
-// default tcp network, prefer IPv4 as net.Listen does, then fall back to IPv6.
-// library-go's serving options accept only one bind IP, so a multi-address
-// hostname must be reduced to one address.
-func selectBindIP(ips []net.IP, bindNetwork string) (net.IP, error) {
-	if len(ips) == 0 {
-		return nil, fmt.Errorf("no IP addresses found")
-	}
-
-	switch bindNetwork {
-	case "tcp4":
-		for _, ip := range ips {
-			if ip.To4() != nil {
-				return ip, nil
-			}
-		}
-		return nil, fmt.Errorf("no IPv4 addresses found")
-	case "tcp6":
-		for _, ip := range ips {
-			if ip.To4() == nil {
-				return ip, nil
-			}
-		}
-		return nil, fmt.Errorf("no IPv6 addresses found")
-	default:
-		for _, ip := range ips {
-			if ip.To4() != nil {
-				return ip, nil
-			}
-		}
-		return ips[0], nil
-	}
+	return bindAddress, nil
 }
 
 func main() {
@@ -188,16 +153,6 @@ func main() {
 			if err != nil {
 				log.Fatal(fmt.Errorf("failed to read config: %w", err))
 			}
-
-			config.ServingInfo.BindAddress, err = normalizeBindAddress(ctx, config.ServingInfo.BindAddress, config.ServingInfo.BindNetwork)
-			if err != nil {
-				log.Fatal(fmt.Errorf("failed to normalize bind address: %w", err))
-			}
-
-			// The serving certificate is injected into the operator pod by the
-			// service CA controller.
-			config.ServingInfo.CertFile = "/etc/secrets/tls.crt"
-			config.ServingInfo.KeyFile = "/etc/secrets/tls.key"
 
 			// Use the parsed bytes as the watcher's baseline so startup-time file changes are detected.
 			var startingFileContent map[string][]byte
