@@ -305,9 +305,12 @@ func (d *driver) CreateStorage(cr *imageregistryv1.Config) error {
 		}
 		util.UpdateCondition(cr, defaults.StorageExists, operatorapi.ConditionTrue, "GCS Bucket Exists", "User supplied GCS bucket exists and is accessible")
 	} else {
-		// If the bucket name is blank, let's generate one
+		// Use a deterministic bucket name to make creation idempotent across
+		// controller retries. This prevents orphaned buckets when the Config CR
+		// update fails with an optimistic lock conflict (OCPBUGS-138638).
 		if len(d.Config.Bucket) == 0 {
-			if d.Config.Bucket, err = util.GenerateStorageName(d.Listers, d.Config.Region); err != nil {
+			d.Config.Bucket, err = util.GenerateDeterministicStorageName(d.Listers, d.Config.Region)
+			if err != nil {
 				return err
 			}
 		}
@@ -334,11 +337,27 @@ func (d *driver) CreateStorage(cr *imageregistryv1.Config) error {
 		}
 
 		if err := bucket.Create(d.Context, d.Config.ProjectID, &bucketAttrs); err != nil {
-			if gerr, ok := err.(*gapi.Error); ok {
+			gerr, ok := err.(*gapi.Error)
+			if ok && gerr.Code == http.StatusConflict {
+				// GCS bucket names share a global namespace and the API does not
+				// report whether an existing bucket is ours, so ownership is
+				// verified through the cluster ownership label before reusing.
+				owned, ownErr := d.bucketOwnedByCluster(bucket)
+				if ownErr != nil {
+					util.UpdateCondition(cr, defaults.StorageExists, operatorapi.ConditionUnknown, "Unable to Check Bucket Ownership", ownErr.Error())
+					return ownErr
+				}
+				if !owned {
+					util.UpdateCondition(cr, defaults.StorageExists, operatorapi.ConditionFalse, "Unable to Access Bucket",
+						fmt.Sprintf("The bucket %s exists, but it is not owned by this cluster", d.Config.Bucket))
+					return fmt.Errorf("bucket %s exists but is not owned by this cluster", d.Config.Bucket)
+				}
+				klog.Infof("bucket %s already exists and is owned by this cluster, reusing", d.Config.Bucket)
+			} else if ok {
 				util.UpdateCondition(cr, defaults.StorageExists, operatorapi.ConditionFalse, strconv.Itoa(gerr.Code), gerr.Error())
 				return err
 			} else {
-				util.UpdateCondition(cr, defaults.StorageExists, operatorapi.ConditionFalse, "Unknown Error Occurred", err.Error())
+				util.UpdateCondition(cr, defaults.StorageExists, operatorapi.ConditionUnknown, "Unknown Error Occurred", err.Error())
 				return err
 			}
 		}
@@ -392,6 +411,32 @@ func (d *driver) CreateStorage(cr *imageregistryv1.Config) error {
 	}
 
 	return nil
+}
+
+// bucketOwnedByCluster reports whether the bucket carries this cluster's
+// ownership label, i.e. whether it was created by a previous reconcile of
+// this operator.
+func (d *driver) bucketOwnedByCluster(bucket *gstorage.BucketHandle) (bool, error) {
+	attrs, err := bucket.Attrs(d.Context)
+	if err != nil {
+		// Buckets created by this operator are readable with its credentials.
+		// A bucket that cannot be read, or no longer exists, is not one this
+		// cluster owns; a later reconcile retries the create and self-heals.
+		// The storage client wraps 404 responses in ErrBucketNotExist, so a
+		// plain API error code check would never match them.
+		if gerr, ok := err.(*gapi.Error); ok && gerr.Code == http.StatusForbidden {
+			return false, nil
+		}
+		if stderrors.Is(err, gstorage.ErrBucketNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	infra, err := util.GetInfrastructure(d.Listers.Infrastructures)
+	if err != nil {
+		return false, err
+	}
+	return attrs.Labels[fmt.Sprintf(ocpDefaultLabelFmt, infra.Status.InfrastructureName)] == "owned", nil
 }
 
 func (d *driver) RemoveStorage(cr *imageregistryv1.Config) (bool, error) {

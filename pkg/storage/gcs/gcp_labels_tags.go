@@ -226,6 +226,12 @@ func (t *tagServiceManager) getTagsToBind(ctx context.Context, bucketName string
 
 	infraTags := toTagValueList(getInfraResourceTagsList(infra.Status.PlatformStatus))
 
+	// DeduplicateTags lists the tags already effective on the bucket only to
+	// filter that set; skip the API call entirely when there is nothing to bind.
+	if len(infraTags) == 0 {
+		return nil, nil
+	}
+
 	return t.tagBindingsClient.DeduplicateTags(ctx, bucketName, infraTags), nil
 }
 
