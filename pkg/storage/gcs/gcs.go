@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"reflect"
 	"strconv"
+	"strings"
 
 	gstorage "cloud.google.com/go/storage"
 	goauth2 "golang.org/x/oauth2/google"
@@ -323,6 +324,10 @@ func (d *driver) CreateStorage(cr *imageregistryv1.Config) error {
 			if err != nil {
 				return err
 			}
+			if err := validateBucketName(bucketName); err != nil {
+				util.UpdateCondition(cr, defaults.StorageExists, operatorapi.ConditionFalse, "Invalid Bucket Name", err.Error())
+				return err
+			}
 		}
 		bucketAttrs := gstorage.BucketAttrs{Location: d.Config.Region}
 		bucket := gclient.Bucket(bucketName)
@@ -369,7 +374,7 @@ func (d *driver) CreateStorage(cr *imageregistryv1.Config) error {
 				util.UpdateCondition(cr, defaults.StorageExists, operatorapi.ConditionFalse, strconv.Itoa(gerr.Code), gerr.Error())
 				return err
 			} else {
-				util.UpdateCondition(cr, defaults.StorageExists, operatorapi.ConditionUnknown, "Unknown Error Occurred", err.Error())
+				util.UpdateCondition(cr, defaults.StorageExists, operatorapi.ConditionFalse, "Unknown Error Occurred", err.Error())
 				return err
 			}
 		}
@@ -439,6 +444,25 @@ func (d *driver) CreateStorage(cr *imageregistryv1.Config) error {
 		return updateTagCondition(cr, err)
 	}
 
+	return nil
+}
+
+// validateBucketName rejects the generated names that GCS reserves for Google.
+// GenerateDeterministicStorageName already covers the rules that are common to
+// the storage backends; the "goog" prefix and the "google" lookalikes are GCS
+// specific, which is why they are checked here and not in the shared helper.
+// Google also matches against an undisclosed list of misspellings for abuse
+// prevention, so this only rejects the obvious ones.
+// https://docs.cloud.google.com/storage/docs/buckets#naming
+func validateBucketName(name string) error {
+	if strings.HasPrefix(name, "goog") {
+		return fmt.Errorf("bucket name %s is invalid: GCS bucket names cannot start with the \"goog\" prefix", name)
+	}
+	for _, lookalike := range []string{"google", "g00gle"} {
+		if strings.Contains(name, lookalike) {
+			return fmt.Errorf("bucket name %s is invalid: GCS bucket names cannot contain %q", name, lookalike)
+		}
+	}
 	return nil
 }
 

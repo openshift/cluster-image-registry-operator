@@ -144,6 +144,27 @@ func GenerateStorageName(listers *regopclient.StorageListers, additionalInfo ...
 // making bucket creation idempotent across controller retries. If this name
 // collides with a bucket owned by another account or project, the caller
 // should return an error (do not fall back to random names).
+//
+// The name is built as <infrastructureName>-image-registry[-<additionalInfo>...]
+// and respects the naming rules that S3 and GCS have in common:
+//
+//   - between 3 and 63 characters: the infrastructure name is never empty, and
+//     the result is truncated at 62 characters;
+//   - lowercase letters, numbers and dashes only, with consecutive dashes
+//     collapsed into one;
+//   - starts and ends with a letter or a number, so a dash left at the end by
+//     the truncation is replaced;
+//   - cannot be read as an IP address, because of the "-image-registry-" infix;
+//   - globally unique, because the infrastructure name carries the installer's
+//     random suffix and comes first, so truncation never removes it.
+//
+// Rules that are specific to one backend are left to its driver. GCS, for
+// instance, additionally rejects names that start with "goog" or that contain
+// a lookalike of "google"; see validateBucketName in pkg/storage/gcs.
+//
+// References:
+// https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucketnamingrules.html
+// https://docs.cloud.google.com/storage/docs/buckets#naming
 func GenerateDeterministicStorageName(listers *regopclient.StorageListers, additionalInfo ...string) (string, error) {
 	infra, err := GetInfrastructure(listers.Infrastructures)
 	if err != nil {

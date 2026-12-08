@@ -366,11 +366,11 @@ func TestCreateStorageDeterministicNaming(t *testing.T) {
 			wantCond: &operatorapi.OperatorCondition{Type: defaults.StorageExists, Status: operatorapi.ConditionUnknown, Reason: "Unable to Check Bucket Ownership"},
 		},
 		{
-			name:      "When the storage API is unreachable, it should fail with an unknown condition",
+			name:      "When the storage API is unreachable, it should fail with a storage does not exist condition",
 			bucket:    "",
 			transport: &errorTripper{err: fmt.Errorf("transport failure")},
 			wantErr:   "transport failure",
-			wantCond:  &operatorapi.OperatorCondition{Type: defaults.StorageExists, Status: operatorapi.ConditionUnknown, Reason: "Unknown Error Occurred"},
+			wantCond:  &operatorapi.OperatorCondition{Type: defaults.StorageExists, Status: operatorapi.ConditionFalse, Reason: "Unknown Error Occurred"},
 		},
 		{
 			name:       "When bucket name is pre-configured, it should use the configured name",
@@ -457,6 +457,50 @@ func TestCreateStorageDeterministicNaming(t *testing.T) {
 			}
 			if config.Spec.Storage.ManagementState == "" {
 				t.Error("expected ManagementState to be set, got empty")
+			}
+		})
+	}
+}
+
+func TestValidateBucketName(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		bucket  string
+		wantErr string
+	}{
+		{
+			name:   "When the name has no reserved word, it should be accepted",
+			bucket: "test-cluster-abc12-image-registry-us-east1",
+		},
+		{
+			name:    "When the name starts with the goog prefix, it should be rejected",
+			bucket:  "goognet-abc12-image-registry-us-east1",
+			wantErr: `cannot start with the "goog" prefix`,
+		},
+		{
+			name:    "When the name contains google, it should be rejected",
+			bucket:  "my-google-abc12-image-registry-us-east1",
+			wantErr: `cannot contain "google"`,
+		},
+		{
+			name:    "When the name contains a google lookalike, it should be rejected",
+			bucket:  "my-g00gle-abc12-image-registry-us-east1",
+			wantErr: `cannot contain "g00gle"`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateBucketName(tt.bucket)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected no error, got %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected an error but got nil")
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("expected error containing %q, got %q", tt.wantErr, err.Error())
 			}
 		})
 	}
