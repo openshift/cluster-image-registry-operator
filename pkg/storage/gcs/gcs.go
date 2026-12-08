@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"reflect"
 	"strconv"
+	"strings"
 
 	gstorage "cloud.google.com/go/storage"
 	goauth2 "golang.org/x/oauth2/google"
@@ -282,6 +283,8 @@ func (d *driver) CreateStorage(cr *imageregistryv1.Config) error {
 	// just update the config
 	var bucketExists bool
 	var bucketCreated bool
+	var bucketReused bool
+	var reusedAttrs *gstorage.BucketAttrs
 	if len(d.Config.Bucket) != 0 {
 		if err := d.bucketExists(d.Config.Bucket); err == nil {
 			bucketExists = true
@@ -305,20 +308,35 @@ func (d *driver) CreateStorage(cr *imageregistryv1.Config) error {
 		}
 		util.UpdateCondition(cr, defaults.StorageExists, operatorapi.ConditionTrue, "GCS Bucket Exists", "User supplied GCS bucket exists and is accessible")
 	} else {
-		// If the bucket name is blank, let's generate one
-		if len(d.Config.Bucket) == 0 {
-			if d.Config.Bucket, err = util.GenerateStorageName(d.Listers, d.Config.Region); err != nil {
+		// Use a deterministic bucket name to make creation idempotent across
+		// controller retries. This prevents orphaned buckets when the Config CR
+		// update fails with an optimistic lock conflict (OCPBUGS-138638).
+		//
+		// The generated name is kept in a local variable until the create
+		// succeeded or ownership of the existing bucket is confirmed. d.Config
+		// aliases cr.Spec.Storage.GCS, and the controller persists spec
+		// changes made during a failed round, so an unvalidated name in
+		// d.Config would be treated as user-supplied by the next reconcile
+		// and could be adopted without an ownership check.
+		bucketName := d.Config.Bucket
+		if len(bucketName) == 0 {
+			bucketName, err = util.GenerateDeterministicStorageName(d.Listers, d.Config.Region)
+			if err != nil {
+				return err
+			}
+			if err := validateBucketName(bucketName); err != nil {
+				util.UpdateCondition(cr, defaults.StorageExists, operatorapi.ConditionFalse, "Invalid Bucket Name", err.Error())
 				return err
 			}
 		}
 		bucketAttrs := gstorage.BucketAttrs{Location: d.Config.Region}
-		bucket := gclient.Bucket(d.Config.Bucket)
+		bucket := gclient.Bucket(bucketName)
 
 		labels, err := getUserLabels(d.Listers.Infrastructures)
 		if err != nil {
 			return err
 		}
-		klog.V(1).Infof("createStorage: %v list of labels will be applied to %s bucket", labels, d.Config.Bucket)
+		klog.V(1).Infof("createStorage: %v list of labels will be applied to %s bucket", labels, bucketName)
 		bucketAttrs.Labels = labels
 
 		// Set KMS encryption at bucket creation time if configured.
@@ -334,7 +352,25 @@ func (d *driver) CreateStorage(cr *imageregistryv1.Config) error {
 		}
 
 		if err := bucket.Create(d.Context, d.Config.ProjectID, &bucketAttrs); err != nil {
-			if gerr, ok := err.(*gapi.Error); ok {
+			gerr, ok := err.(*gapi.Error)
+			if ok && gerr.Code == http.StatusConflict {
+				// GCS bucket names share a global namespace and the API does not
+				// report whether an existing bucket is ours, so ownership is
+				// verified through the cluster ownership label before reusing.
+				owned, attrs, ownErr := d.bucketOwnedByCluster(bucket)
+				if ownErr != nil {
+					util.UpdateCondition(cr, defaults.StorageExists, operatorapi.ConditionUnknown, "Unable to Check Bucket Ownership", ownErr.Error())
+					return ownErr
+				}
+				if !owned {
+					util.UpdateCondition(cr, defaults.StorageExists, operatorapi.ConditionFalse, "Unable to Access Bucket",
+						fmt.Sprintf("The bucket %s exists, but it is not owned by this cluster", bucketName))
+					return fmt.Errorf("bucket %s exists but is not owned by this cluster", bucketName)
+				}
+				bucketReused = true
+				reusedAttrs = attrs
+				klog.Infof("bucket %s already exists and is owned by this cluster, reusing", bucketName)
+			} else if ok {
 				util.UpdateCondition(cr, defaults.StorageExists, operatorapi.ConditionFalse, strconv.Itoa(gerr.Code), gerr.Error())
 				return err
 			} else {
@@ -342,6 +378,9 @@ func (d *driver) CreateStorage(cr *imageregistryv1.Config) error {
 				return err
 			}
 		}
+		// The bucket was created, or the existing bucket was confirmed to be
+		// owned by this cluster; only now is it safe to persist the name.
+		d.Config.Bucket = bucketName
 		if cr.Spec.Storage.ManagementState == "" {
 			cr.Spec.Storage.ManagementState = imageregistryv1.StorageManagementStateManaged
 		}
@@ -371,7 +410,21 @@ func (d *driver) CreateStorage(cr *imageregistryv1.Config) error {
 	if bucketCreated {
 		// Report encryption status based on whether KeyID was configured
 		if len(d.Config.KeyID) != 0 {
-			util.UpdateCondition(cr, defaults.StorageEncrypted, operatorapi.ConditionTrue, "Encryption Successful", "KMS encryption was successfully enabled on the GCS bucket")
+			if bucketReused {
+				// The create returned 409, so the configured key was not
+				// applied by this reconcile; the bucket keeps the key it was
+				// created with. Report encryption as successful only when the
+				// reused bucket's default KMS key matches the configured one,
+				// since the operator does not re-encrypt existing buckets.
+				if reusedAttrs != nil && reusedAttrs.Encryption != nil && reusedAttrs.Encryption.DefaultKMSKeyName == d.Config.KeyID {
+					util.UpdateCondition(cr, defaults.StorageEncrypted, operatorapi.ConditionTrue, "Encryption Successful", "The reused GCS bucket is encrypted with the configured KMS key")
+				} else {
+					util.UpdateCondition(cr, defaults.StorageEncrypted, operatorapi.ConditionFalse, "Encryption Key Mismatch",
+						fmt.Sprintf("The GCS bucket %s is not encrypted with the configured KMS key %s; the operator does not change the encryption of existing buckets", d.Config.Bucket, d.Config.KeyID))
+				}
+			} else {
+				util.UpdateCondition(cr, defaults.StorageEncrypted, operatorapi.ConditionTrue, "Encryption Successful", "KMS encryption was successfully enabled on the GCS bucket")
+			}
 		}
 		// add user-defined tags to the created storage bucket and update `StorageTagged` condition.
 		err = tagMgr.AddTagsToStorageBucket(d.Context, cr)
@@ -392,6 +445,52 @@ func (d *driver) CreateStorage(cr *imageregistryv1.Config) error {
 	}
 
 	return nil
+}
+
+// validateBucketName rejects the generated names that GCS reserves for Google.
+// GenerateDeterministicStorageName already covers the rules that are common to
+// the storage backends; the "goog" prefix and the "google" lookalikes are GCS
+// specific, which is why they are checked here and not in the shared helper.
+// Google also matches against an undisclosed list of misspellings for abuse
+// prevention, so this only rejects the obvious ones.
+// https://docs.cloud.google.com/storage/docs/buckets#naming
+func validateBucketName(name string) error {
+	if strings.HasPrefix(name, "goog") {
+		return fmt.Errorf("bucket name %s is invalid: GCS bucket names cannot start with the \"goog\" prefix", name)
+	}
+	for _, lookalike := range []string{"google", "g00gle"} {
+		if strings.Contains(name, lookalike) {
+			return fmt.Errorf("bucket name %s is invalid: GCS bucket names cannot contain %q", name, lookalike)
+		}
+	}
+	return nil
+}
+
+// bucketOwnedByCluster reports whether the bucket carries this cluster's
+// ownership label, i.e. whether it was created by a previous reconcile of
+// this operator. It also returns the bucket attributes so that callers can
+// report accurate conditions (e.g. encryption) for reused buckets.
+func (d *driver) bucketOwnedByCluster(bucket *gstorage.BucketHandle) (bool, *gstorage.BucketAttrs, error) {
+	attrs, err := bucket.Attrs(d.Context)
+	if err != nil {
+		// Buckets created by this operator are readable with its credentials.
+		// A bucket that cannot be read, or no longer exists, is not one this
+		// cluster owns; a later reconcile retries the create and self-heals.
+		// The storage client wraps 404 responses in ErrBucketNotExist, so a
+		// plain API error code check would never match them.
+		if gerr, ok := err.(*gapi.Error); ok && gerr.Code == http.StatusForbidden {
+			return false, nil, nil
+		}
+		if stderrors.Is(err, gstorage.ErrBucketNotExist) {
+			return false, nil, nil
+		}
+		return false, nil, err
+	}
+	infra, err := util.GetInfrastructure(d.Listers.Infrastructures)
+	if err != nil {
+		return false, nil, err
+	}
+	return attrs.Labels[fmt.Sprintf(ocpDefaultLabelFmt, infra.Status.InfrastructureName)] == "owned", attrs, nil
 }
 
 func (d *driver) RemoveStorage(cr *imageregistryv1.Config) (bool, error) {
