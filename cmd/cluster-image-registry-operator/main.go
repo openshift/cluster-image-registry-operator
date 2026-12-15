@@ -125,6 +125,13 @@ func main() {
 				clock.RealClock{},
 			).WithKubeConfigFile(
 				kubeconfig, nil,
+			).WithComponentNamespace(
+				// Set explicitly rather than letting library-go read
+				// /var/run/secrets/kubernetes.io/serviceaccount/namespace: with an
+				// external control plane that file is written by the control plane
+				// operator and carries a trailing newline, naming a namespace that
+				// does not exist.
+				defaults.ImageRegistryOperatorNamespace,
 			).WithLeaderElection(
 				configv1.LeaderElection{},
 				defaults.ImageRegistryOperatorNamespace,
