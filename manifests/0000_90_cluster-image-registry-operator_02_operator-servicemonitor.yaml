@@ -12,7 +12,8 @@ metadata:
     include.release.openshift.io/single-node-developer: "true"
 spec:
   endpoints:
-  - targetPort: 60000
+  - bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+    targetPort: 60000
     interval: 60s
     scheme: https
     path: /metrics
